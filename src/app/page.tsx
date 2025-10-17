@@ -269,6 +269,260 @@ const normalizeWorlds = (worlds: Partial<World>[]): World[] =>
     };
   });
 
+const PDF_PAGE_WIDTH = 612;
+const PDF_PAGE_HEIGHT = 792;
+const PDF_MARGIN_X = 72;
+const PDF_MARGIN_TOP = 72;
+const PDF_MARGIN_BOTTOM = 72;
+const PDF_LINE_HEIGHT = 16;
+const PDF_TITLE_OFFSET = 24;
+const PDF_LINE_CHAR_LIMIT = 90;
+const PDF_LINES_PER_PAGE = Math.max(
+  1,
+  Math.floor((PDF_PAGE_HEIGHT - PDF_MARGIN_TOP - PDF_MARGIN_BOTTOM - PDF_TITLE_OFFSET) / PDF_LINE_HEIGHT),
+);
+const INITIAL_SYNC_RETRY_DELAY = 2000;
+const MAX_SYNC_RETRY_DELAY = 60000;
+
+type ExportablePage = { node: PageNode; depth: number };
+
+const buildExportablePageIndex = (nodes: PageNode[], depth = 0): ExportablePage[] => {
+  const result: ExportablePage[] = [];
+  nodes.forEach((node) => {
+    result.push({ node, depth });
+    if (node.children?.length) {
+      result.push(...buildExportablePageIndex(node.children, depth + 1));
+    }
+  });
+  return result;
+};
+
+const decodeHtmlEntities = (value: string) =>
+  value
+    .replace(/&nbsp;/gi, ' ')
+    .replace(/&amp;/gi, '&')
+    .replace(/&lt;/gi, '<')
+    .replace(/&gt;/gi, '>')
+    .replace(/&quot;/gi, '"')
+    .replace(/&#39;/g, "'");
+
+const htmlToPlainText = (html: string) => {
+  if (!html) return '';
+
+  const replaced = html
+    .replace(/<br\s*\/?\s*>/gi, '\n')
+    .replace(/<\/(p|div|h[1-6]|li|blockquote)>/gi, '\n')
+    .replace(/<(ul|ol)>/gi, '')
+    .replace(/<li>/gi, '- ')
+    .replace(/<[^>]+>/g, '');
+
+  return decodeHtmlEntities(replaced)
+    .replace(/\r/g, '')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
+};
+
+const wrapText = (text: string, maxLength = PDF_LINE_CHAR_LIMIT) => {
+  const words = text.split(/\s+/);
+  const lines: string[] = [];
+  let current = '';
+
+  const pushCurrent = () => {
+    if (current.trim().length) {
+      lines.push(current.trim());
+    }
+    current = '';
+  };
+
+  for (const rawWord of words) {
+    if (!rawWord) continue;
+    const word = rawWord.trim();
+    if (!word) continue;
+
+    if (word.length >= maxLength) {
+      if (current) {
+        pushCurrent();
+      }
+      for (let index = 0; index < word.length; index += maxLength) {
+        lines.push(word.slice(index, index + maxLength));
+      }
+      continue;
+    }
+
+    const candidate = current ? `${current} ${word}` : word;
+    if (candidate.length > maxLength) {
+      pushCurrent();
+      current = word;
+    } else {
+      current = candidate;
+    }
+  }
+
+  if (current) {
+    pushCurrent();
+  }
+
+  return lines.length ? lines : [''];
+};
+
+const splitContentIntoLines = (content: string) => {
+  const plain = htmlToPlainText(content);
+  if (!plain) {
+    return [];
+  }
+
+  const paragraphs = plain.split(/\n{2,}/);
+  const lines: string[] = [];
+
+  paragraphs.forEach((paragraph, index) => {
+    const trimmed = paragraph.trim();
+    if (!trimmed) {
+      lines.push('');
+    } else {
+      wrapText(trimmed).forEach((line) => lines.push(line));
+    }
+
+    if (index < paragraphs.length - 1) {
+      lines.push('');
+    }
+  });
+
+  return lines.filter((line, index) => !(line === '' && lines[index - 1] === ''));
+};
+
+const escapePdfText = (text: string) =>
+  text
+    .replace(/\\/g, '\\\\')
+    .replace(/\(/g, '\\(')
+    .replace(/\)/g, '\\)')
+    .replace(/\n/g, ' ');
+
+const createPdfBlob = (pages: Array<{ title: string; lines: string[] }>) => {
+  const encoder = new TextEncoder();
+  const objects: string[] = [];
+  const addObject = (body: string) => {
+    objects.push(body);
+    return objects.length;
+  };
+
+  const catalogId = addObject('');
+  const pagesId = addObject('');
+  const fontId = addObject('<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>');
+
+  const effectivePages = pages.length
+    ? pages
+    : [{ title: 'Document', lines: ['No content available.'] }];
+
+  const pageIds: number[] = [];
+
+  effectivePages.forEach(({ title, lines }) => {
+    const safeLines = lines.length ? lines : [''];
+    let stream = 'BT\n';
+    stream += `/F1 18 Tf\n`;
+    stream += `${PDF_MARGIN_X} ${PDF_PAGE_HEIGHT - PDF_MARGIN_TOP} Td\n`;
+    stream += `(${escapePdfText(title || 'Untitled page')}) Tj\n`;
+    stream += `/F1 12 Tf\n`;
+    stream += `0 -${PDF_TITLE_OFFSET} Td\n`;
+    stream += `${PDF_LINE_HEIGHT} TL\n`;
+
+    if (safeLines.length) {
+      stream += `(${escapePdfText(safeLines[0] || ' ')}) Tj\n`;
+      for (let index = 1; index < safeLines.length; index += 1) {
+        stream += `T*\n(${escapePdfText(safeLines[index] || ' ')}) Tj\n`;
+      }
+    }
+
+    stream += 'ET';
+
+    const streamBytes = encoder.encode(stream);
+    const contentId = addObject(`<< /Length ${streamBytes.length} >>\nstream\n${stream}\nendstream`);
+    const pageId = addObject(
+      `<< /Type /Page /Parent ${pagesId} 0 R /MediaBox [0 0 ${PDF_PAGE_WIDTH} ${PDF_PAGE_HEIGHT}] /Resources << /Font << /F1 ${fontId} 0 R >> >> /Contents ${contentId} 0 R >>`,
+    );
+    pageIds.push(pageId);
+  });
+
+  objects[catalogId - 1] = `<< /Type /Catalog /Pages ${pagesId} 0 R >>`;
+  objects[pagesId - 1] = `<< /Type /Pages /Kids [${pageIds.map((id) => `${id} 0 R`).join(' ')}] /Count ${pageIds.length} >>`;
+
+  const header = '%PDF-1.4\n';
+  const bodyChunks: string[] = [];
+  const offsets = new Array(objects.length + 1).fill(0);
+  let offset = encoder.encode(header).length;
+
+  objects.forEach((body, index) => {
+    const objectNumber = index + 1;
+    const chunk = `${objectNumber} 0 obj\n${body}\nendobj\n`;
+    offsets[objectNumber] = offset;
+    offset += encoder.encode(chunk).length;
+    bodyChunks.push(chunk);
+  });
+
+  const xrefStart = offset;
+  const xrefLines = ['xref', `0 ${objects.length + 1}`, '0000000000 65535 f '];
+  for (let objectNumber = 1; objectNumber <= objects.length; objectNumber += 1) {
+    const padded = offsets[objectNumber].toString().padStart(10, '0');
+    xrefLines.push(`${padded} 00000 n `);
+  }
+  const xrefSection = `${xrefLines.join('\n')}\n`;
+  const trailer = `trailer\n<< /Size ${objects.length + 1} /Root ${catalogId} 0 R >>\nstartxref\n${xrefStart}\n%%EOF`;
+
+  const segments = [header, ...bodyChunks, xrefSection, trailer].map((segment) => encoder.encode(segment));
+  const totalLength = segments.reduce((sum, segment) => sum + segment.length, 0);
+  const output = new Uint8Array(totalLength);
+  let position = 0;
+  segments.forEach((segment) => {
+    output.set(segment, position);
+    position += segment.length;
+  });
+
+  return new Blob([output], { type: 'application/pdf' });
+};
+
+const buildPdfPagesFromSelection = (pages: ExportablePage[]) => {
+  const pdfPages: Array<{ title: string; lines: string[] }> = [];
+
+  pages.forEach(({ node, depth }) => {
+    const baseTitle = node.title || 'Untitled page';
+    const title = depth ? `${'  '.repeat(depth)}- ${baseTitle}` : baseTitle;
+    const lines = splitContentIntoLines(node.content).filter((line, index, array) => {
+      if (line.trim().length) {
+        return true;
+      }
+      return index === 0 || array[index - 1].trim().length > 0;
+    });
+    const normalizedLines = lines.length ? lines : [''];
+
+    let startIndex = 0;
+    while (startIndex < normalizedLines.length) {
+      const chunk = normalizedLines.slice(startIndex, startIndex + PDF_LINES_PER_PAGE);
+      pdfPages.push({
+        title: startIndex === 0 ? title : `${title} (cont.)`,
+        lines: chunk.length ? chunk : [''],
+      });
+      startIndex += PDF_LINES_PER_PAGE;
+    }
+
+  });
+
+  return pdfPages;
+};
+
+const triggerFileDownload = (blob: Blob, fileName: string) => {
+  if (typeof window === 'undefined') return;
+
+  const url = URL.createObjectURL(blob);
+  const anchor = document.createElement('a');
+  anchor.href = url;
+  anchor.download = fileName;
+  document.body.appendChild(anchor);
+  anchor.click();
+  document.body.removeChild(anchor);
+  window.setTimeout(() => {
+    URL.revokeObjectURL(url);
+  }, 2000);
+};
+
 type CachedState = {
   worlds: World[];
   pendingChanges: WorldChange[];
@@ -668,7 +922,9 @@ export default function Home() {
   const [saveStatus, setSaveStatus] = useState<'saved' | 'saving' | 'offline' | 'syncing'>('syncing');
   const [isOnline, setIsOnline] = useState(true);
   const exportMenuRef = useRef<HTMLDivElement | null>(null);
-  const previousRootIdsRef = useRef<string[]>([]);
+  const previousExportIdsRef = useRef<string[]>([]);
+  const retryTimerRef = useRef<number | null>(null);
+  const syncRetryDelayRef = useRef(INITIAL_SYNC_RETRY_DELAY);
   const worldsRef = useRef(worlds);
   const pendingChangesRef = useRef<WorldChange[]>([]);
   const flushTimerRef = useRef<number | null>(null);
@@ -757,6 +1013,10 @@ export default function Home() {
         window.clearTimeout(flushTimerRef.current);
         flushTimerRef.current = null;
       }
+      if (retryTimerRef.current) {
+        window.clearTimeout(retryTimerRef.current);
+        retryTimerRef.current = null;
+      }
     };
   }, []);
 
@@ -815,13 +1075,29 @@ export default function Home() {
   const currentUser = useMemo(() => getCurrentUserCollaborator(), [getCurrentUserCollaborator]);
 
   const flushPendingChanges = useCallback(async () => {
+    const scheduleRetry = () => {
+      if (typeof window === 'undefined') return;
+      if (retryTimerRef.current) return;
+      const delay = Math.min(syncRetryDelayRef.current, MAX_SYNC_RETRY_DELAY);
+      retryTimerRef.current = window.setTimeout(() => {
+        retryTimerRef.current = null;
+        void flushPendingChanges();
+      }, delay);
+    };
+
     if (!pendingChangesRef.current.length) {
       setSaveStatus('saved');
+      syncRetryDelayRef.current = INITIAL_SYNC_RETRY_DELAY;
+      if (retryTimerRef.current) {
+        window.clearTimeout(retryTimerRef.current);
+        retryTimerRef.current = null;
+      }
       return;
     }
 
     if (!isOnline) {
       setSaveStatus('offline');
+      scheduleRetry();
       return;
     }
 
@@ -856,10 +1132,18 @@ export default function Home() {
       });
       saveCachedState(serverWorlds, []);
       setSaveStatus('saved');
+      syncRetryDelayRef.current = INITIAL_SYNC_RETRY_DELAY;
+      if (retryTimerRef.current) {
+        window.clearTimeout(retryTimerRef.current);
+        retryTimerRef.current = null;
+      }
     } catch (error) {
       console.error('World sync failed.', error);
       pendingChangesRef.current = [...batch, ...pendingChangesRef.current];
+      saveCachedState(worldsRef.current, pendingChangesRef.current);
       setSaveStatus('offline');
+      syncRetryDelayRef.current = Math.min(syncRetryDelayRef.current * 2, MAX_SYNC_RETRY_DELAY);
+      scheduleRetry();
     }
   }, [commitWorldsUpdate, isOnline]);
 
@@ -870,6 +1154,12 @@ export default function Home() {
       pendingChangesRef.current = [...pendingChangesRef.current, ...changes];
       saveCachedState(worldsRef.current, pendingChangesRef.current);
       setSaveStatus(isOnline ? 'saving' : 'offline');
+
+      if (retryTimerRef.current) {
+        window.clearTimeout(retryTimerRef.current);
+        retryTimerRef.current = null;
+      }
+      syncRetryDelayRef.current = INITIAL_SYNC_RETRY_DELAY;
 
       if (flushTimerRef.current) {
         window.clearTimeout(flushTimerRef.current);
@@ -884,6 +1174,14 @@ export default function Home() {
   );
 
   useEffect(() => {
+    if (isOnline) {
+      syncRetryDelayRef.current = INITIAL_SYNC_RETRY_DELAY;
+      if (retryTimerRef.current) {
+        window.clearTimeout(retryTimerRef.current);
+        retryTimerRef.current = null;
+      }
+    }
+
     if (isOnline && pendingChangesRef.current.length) {
       void flushPendingChanges();
     }
@@ -997,9 +1295,13 @@ export default function Home() {
   const currentPageId = selectedPage?.id ?? null;
   const currentPageTitle = selectedPage?.title ?? '';
   const currentPageContent = selectedPage?.content ?? '';
-  const rootPageIdSignature = useMemo(
-    () => (activeWorld?.pages ?? []).map((page) => page.id).join('|'),
+  const exportablePages = useMemo(
+    () => buildExportablePageIndex(activeWorld?.pages ?? []),
     [activeWorld?.pages],
+  );
+  const exportablePageIdSignature = useMemo(
+    () => exportablePages.map((entry) => entry.node.id).join('|'),
+    [exportablePages],
   );
   const favoritePages = useMemo(
     () => (activeWorld ? flattenPages(activeWorld.pages).filter((page) => page.favorite) : []),
@@ -1098,11 +1400,10 @@ export default function Home() {
   }, []);
 
   useEffect(() => {
-    const rootPages = activeWorld?.pages ?? [];
-    const currentRootIds = rootPages.map((page) => page.id);
-    const previousRootIds = previousRootIdsRef.current;
-    const removedIds = previousRootIds.filter((id) => !currentRootIds.includes(id));
-    const addedIds = currentRootIds.filter((id) => !previousRootIds.includes(id));
+    const currentIds = exportablePages.map((entry) => entry.node.id);
+    const previousIds = previousExportIdsRef.current;
+    const removedIds = previousIds.filter((id) => !currentIds.includes(id));
+    const addedIds = currentIds.filter((id) => !previousIds.includes(id));
 
     setSelectedExportPageIds((prev) => {
       let next = prev;
@@ -1121,15 +1422,15 @@ export default function Home() {
         }
       }
 
-      if (!prev.length && currentRootIds.length && !changed) {
-        return currentRootIds;
+      if (!prev.length && currentIds.length && !changed) {
+        return currentIds;
       }
 
       return changed ? next : prev;
     });
 
-    previousRootIdsRef.current = currentRootIds;
-  }, [activeWorld, activeWorldId, rootPageIdSignature]);
+    previousExportIdsRef.current = currentIds;
+  }, [activeWorldId, exportablePages, exportablePageIdSignature]);
 
   useEffect(() => {
     if (!isExportMenuOpen) return;
@@ -1711,6 +2012,12 @@ export default function Home() {
       flushTimerRef.current = null;
     }
 
+    if (retryTimerRef.current) {
+      window.clearTimeout(retryTimerRef.current);
+      retryTimerRef.current = null;
+    }
+    syncRetryDelayRef.current = INITIAL_SYNC_RETRY_DELAY;
+
     await flushPendingChanges();
   };
 
@@ -1721,9 +2028,8 @@ export default function Home() {
   };
 
   const handleExportPdf = () => {
-    const rootPages = activeWorld?.pages ?? [];
     const selectedSet = new Set(selectedExportPageIds);
-    const selectedPages = rootPages.filter((page) => selectedSet.has(page.id));
+    const selectedPages = exportablePages.filter((entry) => selectedSet.has(entry.node.id));
 
     if (!selectedPages.length) {
       if (typeof window !== 'undefined') {
@@ -1734,11 +2040,27 @@ export default function Home() {
 
     setIsExportMenuOpen(false);
 
-    if (typeof window !== 'undefined') {
-      const titles = selectedPages.map((page) => page.title || 'Untitled page').join(', ');
-      window.setTimeout(() => {
-        window.alert(`Preparing a PDF with: ${titles}. It will download shortly.`);
-      }, 150);
+    if (typeof window === 'undefined') {
+      return;
+    }
+
+    try {
+      const pdfPages = buildPdfPagesFromSelection(selectedPages);
+      const blob = createPdfBlob(pdfPages);
+      const worldName = activeWorld?.name ?? 'world';
+      let sanitizedName = worldName
+        .toLowerCase()
+        .replace(/[^a-z0-9]+/gi, '-')
+        .replace(/^-+|-+$/g, '')
+        .trim();
+      if (!sanitizedName) {
+        sanitizedName = 'world';
+      }
+      const fileName = `${sanitizedName}-export.pdf`;
+      triggerFileDownload(blob, fileName);
+    } catch (error) {
+      console.error('PDF export failed.', error);
+      window.alert('Unable to generate the PDF right now. Please try again in a moment.');
     }
   };
 
@@ -1747,8 +2069,7 @@ export default function Home() {
   };
 
   const handleSelectAllExportPages = () => {
-    const rootPages = activeWorld?.pages ?? [];
-    setSelectedExportPageIds(rootPages.map((page) => page.id));
+    setSelectedExportPageIds(exportablePages.map((entry) => entry.node.id));
   };
 
   const handleClearExportPages = () => {
@@ -2299,9 +2620,8 @@ export default function Home() {
       ? 'w-full bg-transparent text-3xl font-semibold text-slate-800 outline-none placeholder:text-slate-400'
       : 'w-full bg-transparent text-3xl font-semibold text-slate-50 outline-none placeholder:text-slate-500';
 
-    const rootPages = activeWorld?.pages ?? [];
     const selectedExportCount = selectedExportPageIds.length;
-    const totalExportable = rootPages.length;
+    const totalExportable = exportablePages.length;
 
     const handleTextSizeSelect = (value: string) => {
       setTextSize(value);
@@ -2437,26 +2757,32 @@ export default function Home() {
                 {isExportMenuOpen ? (
                   <div className={exportMenuClasses} role="menu">
                     <p className={exportMenuHeadingClass}>Export PDF</p>
-                    <p className={exportMenuDescriptionClass}>Choose pages from your inbox to include in the download.</p>
-                    {rootPages.length ? (
+                    <p className={exportMenuDescriptionClass}>Choose pages from your world index to include in the download.</p>
+                    {exportablePages.length ? (
                       <>
                         <ul className={exportMenuListClass}>
-                          {rootPages.map((page) => {
-                            const isChecked = selectedExportPageIds.includes(page.id);
+                          {exportablePages.map((entry) => {
+                            const { node, depth } = entry;
+                            const isChecked = selectedExportPageIds.includes(node.id);
                             return (
-                              <li key={page.id} className={exportMenuItemClass}>
+                              <li key={node.id} className={exportMenuItemClass}>
                                 <label className="flex flex-1 items-center gap-2">
                                   <input
                                     type="checkbox"
                                     checked={isChecked}
-                                    onChange={() => handleToggleExportPage(page.id)}
+                                    onChange={() => handleToggleExportPage(node.id)}
                                     className={`h-4 w-4 rounded border focus:ring-2 ${
                                       isLightMode
                                         ? 'border-slate-300 text-indigo-500 focus:ring-indigo-300/70'
                                         : 'border-slate-600 bg-slate-900 text-indigo-300 focus:ring-indigo-400/60'
                                     }`}
                                   />
-                                  <span className="truncate">{page.title || 'Untitled page'}</span>
+                                  <span
+                                    className="flex-1 truncate"
+                                    style={{ paddingLeft: depth ? `${depth * 12}px` : undefined }}
+                                  >
+                                    {node.title || 'Untitled page'}
+                                  </span>
                                 </label>
                               </li>
                             );
